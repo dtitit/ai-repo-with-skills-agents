@@ -8,13 +8,15 @@
 #   .agents/skills      -> <rel>/skills
 #   .opencode/agents    -> <rel>/agents
 #   .opencode/commands  -> <rel>/commands
-#   .roo/agents         -> <rel>/agents
+#   .roomodes (корень)  -> <rel>/.roomodes   (генерируется из agents/*.md)
 #   .roo/commands       -> <rel>/commands
-# (.roo можно переименовать в .roocode через ROO_DIR.)
-# Папки .agents, .opencode, .roo добавляются в .git/info/exclude.
+# (.roo/agents больше НЕ создаётся — Roo Code не читает эту папку;
+#  агентов для Roo Code доставляет сгенерированный .roomodes.)
+# Папки .agents, .opencode, .roo + файл .roomodes добавляются в
+# .git/info/exclude, чтобы не засорять git status и не трогать общий .gitignore.
 #
 # Использование:
-#   ./setup-ai-env.sh              — все найденные репо (глубина до 3)
+#   ./setup-ai-env.sh              — все Git-репо (глубина до 3) + корень project/
 #   ./setup-ai-env.sh ../pr1       — только указанный репо
 #   ./setup-ai-env.sh --unlink     — удалить симлинки и пустые папки (все)
 #   ./setup-ai-env.sh ../pr1 --unlink — удалить в указанном репо
@@ -23,6 +25,7 @@ set -euo pipefail
 
 # ==================== Конфигурация ====================
 ROO_DIR=".roo"               # имя папки Roo Code: .roo | .roocode
+ROOMODES_FILE=".roomodes"    # файл кастомных режимов Roo Code (генерируется)
 
 # WSL: bash запущен из Linux, но ссылки нужны Windows-приложениям
 # (opencode.exe и т.п.), которые не видят Linux-симлинки. Поэтому под WSL
@@ -45,7 +48,26 @@ for sub in "${SOURCE_SUBDIRS[@]}"; do
     fi
 done
 
-# ==================== Функции ====================
+# ==================== Вспомогательные функции ====================
+
+# Экранирование строки для JSON
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# Обрезка по краям (пробелы/табы)
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
 
 # Относительный путь от $1 к $2 (чистый bash, Linux + macOS)
 relpath() {
@@ -75,17 +97,139 @@ log_warn() { printf '[WARN]  %s\n' "$*" >&2; }
 log_err()  { printf '[ERR]   %s\n' "$*" >&2; }
 log_step() { printf '\n=== %s ===\n' "$*"; }
 
+# ==================== Генерация .roomodes из agents/*.md ====================
+
+# Читает файл агента OpenCode (markdown + frontmatter) и выводит одну JSON-запись
+# режима Roo Code в stdout (без запятой в конце).
+roomodes_entry() {
+    local file="$1" slug desc line k v in_fm=0 body_started=0 body="" groups=()
+    local has_edit=0 has_bash=0
+
+    slug="$(basename "$file" .md)"
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ $body_started -eq 1 ]]; then
+            body+="${line}"$'\n'
+            continue
+        fi
+        if [[ $in_fm -eq 0 ]]; then
+            if [[ "$line" == "---" ]]; then in_fm=1; continue; fi
+            continue
+        fi
+        if [[ "$line" == "---" ]]; then
+            body_started=1
+            continue
+        fi
+        # detect nested permission keys (edit, bash) for Roo group mapping
+        if [[ "$line" =~ ^[[:space:]]*(edit|bash):[[:space:]]*$ ]]; then
+            case "${BASH_REMATCH[1]}" in
+                edit) has_edit=1 ;;
+                bash) has_bash=1 ;;
+            esac
+        fi
+        # frontmatter строка key: value (скалярные только)
+        if [[ "$line" =~ ^([[:space:]]*)([^:]+):[[:space:]]*(.*)$ ]]; then
+            k="$(trim "${BASH_REMATCH[2]}")"
+            v="$(trim "${BASH_REMATCH[3]}")"
+            if [[ -z "$v" ]]; then
+                continue   # вложенные секции permission: — не скаляры
+            fi
+            case "$k" in
+                description) desc="$v" ;;
+            esac
+        fi
+    done < "$file"
+
+    [[ -z "$desc" ]] && desc="$slug"
+
+    # короткое имя режима из slug: business-analyst → Business analyst
+    local name_raw="${slug//-/ }"
+    local name="${name_raw^}"
+
+    local esc_name esc_role esc_instr esc_desc esc_slug
+    esc_slug="$(json_escape "$slug")"
+    esc_name="$(json_escape "$name")"
+    esc_desc="$(json_escape "$desc")"
+    esc_role="$(json_escape "$body")"
+    esc_instr="$(json_escape "$body")"
+
+    # Roo Code валидные группы: read, edit, command, browser, mcp
+    # OpenCode read/glob/grep/list → Roo "read"; edit → "edit"; bash → "command"
+    local groups_json="[\"read\""
+    [[ $has_edit -eq 1 ]] && groups_json+=",\"edit\""
+    [[ $has_bash -eq 1 ]] && groups_json+=",\"command\""
+    groups_json+="]"
+
+    cat <<EOF
+  {
+    "slug": "$esc_slug",
+    "name": "$esc_name",
+    "roleDefinition": "$esc_role",
+    "customInstructions": "$esc_instr",
+    "description": "$esc_desc",
+    "groups": $groups_json
+  }
+EOF
+}
+
+# Генерирует SOURCE_REPO/.roomodes из всех agents/*.md.
+generate_roomodes() {
+    local source_agents="$SOURCE_REPO/agents"
+    local output="$SOURCE_REPO/$ROOMODES_FILE"
+    local files=() f entry entries=() n=0 i
+
+    if [[ ! -d "$source_agents" ]]; then
+        log_warn "  generate_roomodes: нет папки $source_agents, пишу пустой .roomodes"
+        printf '{"customModes":[]}\n' > "$output"
+        return 0
+    fi
+
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && files+=("$f")
+    done < <(find "$source_agents" -maxdepth 1 -name '*.md' -type f | sort)
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        printf '{"customModes":[]}\n' > "$output"
+        log_info "  generate_roomodes: агентов не найдено, записан пустой .roomodes"
+        return 0
+    fi
+
+    for f in "${files[@]}"; do
+        entry="$(roomodes_entry "$f")"
+        entries+=("$entry")
+        ((n++)) || true
+    done
+
+    {
+        printf '{"customModes":[\n'
+        i=0
+        for entry in "${entries[@]}"; do
+            ((i++)) || true
+            printf '%s' "$entry"
+            [[ $i -lt $n ]] && printf ','
+            printf '\n'
+        done
+        printf ']}\n'
+    } > "$output"
+
+    log_ok "  generate_roomodes: сгенерировано $n режимов в $output"
+}
+
+# ==================== Исключения ====================
+
 ensure_exclude() {
     local repo="$1" exclude_file="$repo/.git/info/exclude" entry
     mkdir -p "$repo/.git/info"
     touch "$exclude_file"
-    for entry in ".agents/" ".opencode/" "$ROO_DIR/"; do
+    for entry in ".agents/" ".opencode/" "$ROO_DIR/" "$ROOMODES_FILE"; do
         if ! grep -qxF -- "$entry" "$exclude_file"; then
             printf '%s\n' "$entry" >> "$exclude_file"
             log_info "  exclude: добавлено '$entry'"
         fi
     done
 }
+
+# ==================== Симлинки / junctions ====================
 
 create_junction() {
     local link="$1" target_abs="$2" win_link win_target
@@ -112,6 +256,57 @@ remove_junction() {
     if cmd.exe /c fsutil reparsepoint query "$win_link" >/dev/null 2>&1; then
         if cmd.exe /c rmdir "$win_link" >/dev/null 2>&1; then
             log_ok "  удалён junction: $link"
+        fi
+    fi
+}
+
+# create_file_link — для .roomodes (ФАЙЛ, не каталог).
+# Под WSL не используем mklink /J (junction-to-file не работает — Windows
+# не читает такой репарс-точка как файл). Копируем файл (пересоздаётся при
+# каждом запуске). На нативном bash — обычный symlink.
+create_file_link() {
+    local link="$1" target="$2" link_dir target_abs win_link
+    link_dir="$(dirname "$link")"
+    mkdir -p "$link_dir"
+    target_abs="$(realpath -m "$link_dir/$target")"
+
+    # удаляем существующую ссылку/файл/junction (включая ошибочную directory junction)
+    if [[ -e "$link" || -L "$link" ]]; then
+        rm -f "$link" 2>/dev/null || true
+        if [[ "$IS_WSL" -eq 1 ]]; then
+            win_link="$(wslpath -w "$link")"
+            cmd.exe /c rmdir "$win_link" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ "$IS_WSL" -eq 1 ]]; then
+        if cp "$target_abs" "$link" 2>/dev/null; then
+            log_ok "  скопирован .roomodes: $link"
+        else
+            log_err "  не удалось скопировать .roomodes: $link"
+        fi
+    else
+        ln -sf "$target" "$link"
+        log_ok "  создан symlink: $link -> $target"
+    fi
+}
+
+remove_file_link() {
+    local link="$1" win_link
+    if [[ "$IS_WSL" -eq 1 ]]; then
+        win_link="$(wslpath -w "$link")"
+        cmd.exe /c rmdir "$win_link" >/dev/null 2>&1 || true
+        cmd.exe /c del "$win_link" >/dev/null 2>&1 || true
+        rm -f "$link" 2>/dev/null || true
+        if [[ ! -e "$link" && ! -L "$link" ]]; then
+            log_ok "  удалён .roomodes: $link"
+        else
+            log_warn "  не удалось удалить .roomodes: $link"
+        fi
+    else
+        if [[ -L "$link" || -e "$link" ]]; then
+            rm -f "$link"
+            log_ok "  удалён .roomodes: $link"
         fi
     fi
 }
@@ -144,7 +339,8 @@ create_one_link() {
 }
 
 create_links() {
-    local repo="$1" agents_rel opencode_rel roo_rel
+    local repo="$1" rel agents_rel opencode_rel roo_rel
+    rel="$(relpath "$repo" "$SOURCE_REPO")"
     agents_rel="$(relpath "$repo/.agents"    "$SOURCE_REPO")"
     opencode_rel="$(relpath "$repo/.opencode" "$SOURCE_REPO")"
     roo_rel="$(relpath "$repo/$ROO_DIR"      "$SOURCE_REPO")"
@@ -152,7 +348,7 @@ create_links() {
     create_one_link "$repo/.agents/skills"      "$agents_rel/skills"
     create_one_link "$repo/.opencode/agents"    "$opencode_rel/agents"
     create_one_link "$repo/.opencode/commands"  "$opencode_rel/commands"
-    create_one_link "$repo/$ROO_DIR/agents"     "$roo_rel/agents"
+    create_file_link "$repo/$ROOMODES_FILE"     "$rel/$ROOMODES_FILE"
     create_one_link "$repo/$ROO_DIR/commands"   "$roo_rel/commands"
 }
 
@@ -176,7 +372,8 @@ remove_one_link() {
 }
 
 remove_links() {
-    local repo="$1" agents_rel opencode_rel roo_rel
+    local repo="$1" rel agents_rel opencode_rel roo_rel
+    rel="$(relpath "$repo" "$SOURCE_REPO")"
     agents_rel="$(relpath "$repo/.agents"    "$SOURCE_REPO")"
     opencode_rel="$(relpath "$repo/.opencode" "$SOURCE_REPO")"
     roo_rel="$(relpath "$repo/$ROO_DIR"      "$SOURCE_REPO")"
@@ -184,7 +381,7 @@ remove_links() {
     remove_one_link "$repo/.agents/skills"      "$agents_rel/skills"
     remove_one_link "$repo/.opencode/agents"    "$opencode_rel/agents"
     remove_one_link "$repo/.opencode/commands"  "$opencode_rel/commands"
-    remove_one_link "$repo/$ROO_DIR/agents"     "$roo_rel/agents"
+    remove_file_link "$repo/$ROOMODES_FILE"     "$rel/$ROOMODES_FILE"
     remove_one_link "$repo/$ROO_DIR/commands"   "$roo_rel/commands"
 
     local dir
@@ -278,12 +475,12 @@ if [[ ${#REPOS[@]} -gt 0 ]]; then
 fi
 
 # ==================== Выполнение ====================
-if [[ ${#REPOS[@]} -eq 0 ]]; then
-    log_warn "Git-репозитории не найдены в $PROJECT_DIR"
-fi
-
 mode="link"
 [[ "$UNLINK" -eq 1 ]] && mode="unlink"
+
+if [[ "$mode" == "link" ]]; then
+    generate_roomodes
+fi
 
 log_info "Режим: $mode | Источник: $SOURCE_REPO | Репозиториев: ${#REPOS[@]}"
 
